@@ -19,12 +19,10 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/penny-vault/pvbt/asset"
 	"github.com/penny-vault/pvbt/engine"
 	"github.com/penny-vault/pvbt/portfolio"
 )
@@ -32,63 +30,48 @@ import (
 //go:embed README.md
 var description string
 
-// BuyAndHold allocates to a user-specified set of tickers and weights and
-// rebalances back to those target weights once per year.
+// BuyAndHold allocates to a user-specified set of tickers and weights and,
+// unless Rebalance is off, returns to those target weights once per year.
 type BuyAndHold struct {
-	Holdings string `pvbt:"holdings" desc:"Comma-separated TICKER:WEIGHT pairs (e.g. SPY:0.6,QQQ:0.3,BND:0.1). Weights summing below 1.0 leave the remainder in cash." default:"SPY:1.0" suggest:"SP500=SPY:1.0|SixtyForty=SPY:0.6,IEF:0.4|ThreeFund=VTI:0.6,VXUS:0.3,BND:0.1"`
-
-	parsed   []targetWeight
-	parseErr error
-}
-
-type targetWeight struct {
-	Ticker string
-	Weight float64
+	Holdings  portfolio.WeightedAssetList `pvbt:"holdings" desc:"Comma-separated TICKER:WEIGHT pairs (e.g. SPY:0.6,QQQ:0.3,BND:0.1). Weights summing below 1.0 leave the remainder in cash." default:"SPY:1.0" suggest:"SP500=SPY:1.0|SixtyForty=SPY:0.6,IEF:0.4|ThreeFund=VTI:0.6,VXUS:0.3,BND:0.1"`
+	Rebalance bool                        `pvbt:"rebalance" desc:"Rebalance to the target weights every December" default:"true" suggest:"SP500=true|SixtyForty=true|ThreeFund=true"`
 }
 
 func (s *BuyAndHold) Name() string { return "Buy and Hold" }
 
-func (s *BuyAndHold) Setup(_ *engine.Engine) {
-	s.parsed, s.parseErr = parseHoldings(s.Holdings)
-}
+func (s *BuyAndHold) Setup(_ *engine.Engine) {}
 
 func (s *BuyAndHold) Describe() engine.StrategyDescription {
 	return engine.StrategyDescription{
 		ShortCode:   "bnh",
 		Description: description,
 		Source:      "",
-		Version:     "1.0.1",
-		VersionDate: time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC),
+		Version:     "1.1.0",
+		VersionDate: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
 		Schedule:    "@monthend",
 		Benchmark:   "SPY",
 	}
 }
 
-func (s *BuyAndHold) Compute(ctx context.Context, eng *engine.Engine, _ portfolio.Portfolio, batch *portfolio.Batch) error {
-	if s.parseErr != nil {
-		return s.parseErr
-	}
+func (s *BuyAndHold) Compute(ctx context.Context, eng *engine.Engine, strategyPortfolio portfolio.Portfolio, batch *portfolio.Batch) error {
+	// Ask the portfolio rather than remembering the purchase on the strategy,
+	// so that a live restart does not buy twice.
+	firstPurchase := len(strategyPortfolio.Holdings()) == 0
 
 	// Annual rebalance: tradecron has no @yearend directive, so use @monthend
 	// and filter to December here.
-	if eng.CurrentDate().Month() != time.December {
+	annualRebalance := s.Rebalance && eng.CurrentDate().Month() == time.December
+
+	if !firstPurchase && !annualRebalance {
 		return nil
 	}
 
-	members := make(map[asset.Asset]float64, len(s.parsed))
-
-	parts := make([]string, 0, len(s.parsed))
-	for _, tw := range s.parsed {
-		members[eng.Asset(tw.Ticker)] = tw.Weight
-		parts = append(parts, fmt.Sprintf("%.1f%% %s", tw.Weight*100, tw.Ticker))
-	}
-
-	justification := "buy and hold: " + strings.Join(parts, ", ")
+	justification := s.justification()
 	batch.Annotate("justification", justification)
 
 	allocation := portfolio.Allocation{
 		Date:          eng.CurrentDate(),
-		Members:       members,
+		Members:       s.Holdings.Members(),
 		Justification: justification,
 	}
 
@@ -99,58 +82,18 @@ func (s *BuyAndHold) Compute(ctx context.Context, eng *engine.Engine, _ portfoli
 	return nil
 }
 
-func parseHoldings(spec string) ([]targetWeight, error) {
-	seen := make(map[string]bool)
+// justification lists the target weights sorted by ticker.
+func (s *BuyAndHold) justification() string {
+	// Sort a copy: the order of Holdings is part of the recorded parameters.
+	sorted := slices.Clone(s.Holdings)
+	slices.SortFunc(sorted, func(left, right portfolio.WeightedAsset) int {
+		return strings.Compare(left.Asset.Ticker, right.Asset.Ticker)
+	})
 
-	var (
-		out   []targetWeight
-		total float64
-	)
-
-	for _, pair := range strings.Split(spec, ",") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-
-		kv := strings.SplitN(pair, ":", 2)
-		if len(kv) != 2 {
-			return nil, fmt.Errorf("invalid holdings entry %q (expected TICKER:WEIGHT)", pair)
-		}
-
-		ticker := strings.ToUpper(strings.TrimSpace(kv[0]))
-
-		weight, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid weight in %q: %w", pair, err)
-		}
-
-		if ticker == "" {
-			return nil, fmt.Errorf("empty ticker in %q", pair)
-		}
-
-		if weight <= 0 {
-			return nil, fmt.Errorf("weight must be positive in %q", pair)
-		}
-
-		if seen[ticker] {
-			return nil, fmt.Errorf("duplicate ticker %q", ticker)
-		}
-
-		seen[ticker] = true
-		out = append(out, targetWeight{Ticker: ticker, Weight: weight})
-		total += weight
+	parts := make([]string, 0, len(sorted))
+	for _, holding := range sorted {
+		parts = append(parts, fmt.Sprintf("%.1f%% %s", holding.Weight*100, holding.Asset.Ticker))
 	}
 
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no holdings specified")
-	}
-
-	if total > 1.0001 {
-		return nil, fmt.Errorf("weights sum to %.4f; long-only buy-and-hold requires sum <= 1.0", total)
-	}
-
-	sort.Slice(out, func(i, j int) bool { return out[i].Ticker < out[j].Ticker })
-
-	return out, nil
+	return "buy and hold: " + strings.Join(parts, ", ")
 }
