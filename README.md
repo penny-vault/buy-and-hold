@@ -4,11 +4,13 @@ The **Buy and Hold** strategy allocates capital across a user-specified list of 
 
 ## Rules
 
-1. On the last trading day of the first month, buy the target weights.
+1. On the first trading day on or after the start date, buy the target weights.
 2. On the last trading day of each calendar year, rebalance to the target weights, unless **Rebalance** is off.
 3. Hold the positions in between.
 
-After the first purchase, the strategy trades at most once per year per holding.
+If a holding has no price yet at the first purchase, its share stays in cash. It is bought on the first day it trades.
+
+After its first purchase, each holding trades at most once per year.
 
 ## Parameters
 
@@ -16,7 +18,7 @@ After the first purchase, the strategy trades at most once per year per holding.
   - Weights must not be negative and must sum to no more than `1.0`.
   - Anything below `1.0` is held as cash.
   - Example: `SPY:0.6,IEF:0.4` for a classic 60/40 split.
-- **Rebalance**: rebalance to the target weights every December (default: `true`). When off, the strategy never trades again after the first purchase.
+- **Rebalance**: rebalance to the target weights every December (default: `true`). When off, the strategy never trades again after the first purchase, except to buy holdings that were not yet available.
 
 ## Presets
 

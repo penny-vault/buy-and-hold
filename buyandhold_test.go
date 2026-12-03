@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -30,11 +31,43 @@ func (list assetList) LookupAsset(_ context.Context, ticker string) (asset.Asset
 	return asset.Asset{}, fmt.Errorf("unknown ticker: %s", ticker)
 }
 
+// rescheduled is BuyAndHold on a different schedule.
+type rescheduled struct {
+	BuyAndHold
+	schedule string
+}
+
+func (r *rescheduled) Describe() engine.StrategyDescription {
+	description := r.BuyAndHold.Describe()
+	description.Schedule = r.schedule
+
+	return description
+}
+
+// scheduleEntries pairs each schedule with the trades expected from it.
+func scheduleEntries() []TableEntry {
+	var entries []TableEntry
+
+	for _, schedule := range []string{
+		"@daily", "@close * * *", "0 10,14 * * *", "@weekbegin", "@weekend",
+		"@monthbegin", "@monthend", "@quarterbegin", "@quarterend",
+	} {
+		entries = append(entries,
+			Entry(nil, schedule, true, []string{"2023-03-10", "2023-08-15", "2023-12-29", "2024-12-31"}),
+			Entry(nil, schedule, false, []string{"2023-03-10", "2023-08-15"}))
+	}
+
+	return entries
+}
+
 var _ = Describe("BuyAndHold", func() {
 	var (
 		spy    = asset.Asset{CompositeFigi: "FIGI-SPY", Ticker: "SPY"}
 		ief    = asset.Asset{CompositeFigi: "FIGI-IEF", Ticker: "IEF"}
-		assets = assetList{spy, ief}
+		ant    = asset.Asset{CompositeFigi: "FIGI-ANT", Ticker: "ANT"}
+		bee    = asset.Asset{CompositeFigi: "FIGI-BEE", Ticker: "BEE"}
+		cat    = asset.Asset{CompositeFigi: "FIGI-CAT", Ticker: "CAT"}
+		assets = assetList{spy, ief, ant, bee, cat}
 
 		nyc      *time.Location
 		provider *data.TestProvider
@@ -62,7 +95,15 @@ var _ = Describe("BuyAndHold", func() {
 		// SPY rises and IEF stays flat, so the weights drift every month.
 		var columns [][]float64
 
-		for _, dailyGain := range []float64{0.1, 0} {
+		// ANT, BEE and CAT have no prices before these dates.
+		listed := []time.Time{
+			{}, {},
+			time.Date(2023, 8, 15, 0, 0, 0, 0, nyc),
+			time.Date(2024, 2, 15, 0, 0, 0, 0, nyc),
+			time.Date(2023, 12, 12, 0, 0, 0, 0, nyc),
+		}
+
+		for assetIdx, dailyGain := range []float64{0.1, 0, 0, 0, 0} {
 			price := make([]float64, len(times))
 			zero := make([]float64, len(times))
 			one := make([]float64, len(times))
@@ -72,6 +113,10 @@ var _ = Describe("BuyAndHold", func() {
 				price[idx] = 100 + dailyGain*float64(idx)
 				one[idx] = 1
 				volume[idx] = 1_000_000
+
+				if times[idx].Before(listed[assetIdx]) {
+					price[idx] = math.NaN()
+				}
 			}
 
 			columns = append(columns, price, price, price, price, zero, one, volume)
@@ -83,8 +128,8 @@ var _ = Describe("BuyAndHold", func() {
 		provider = data.NewTestProvider(metrics, frame)
 	})
 
-	// run backtests March 2023 through December 2024 and returns the portfolio.
-	run := func(preset string, params map[string]string, opts ...engine.Option) portfolio.Portfolio {
+	// runFrom backtests from start through December 2024 and returns the portfolio.
+	runFrom := func(start time.Time, preset string, params map[string]string, opts ...engine.Option) portfolio.Portfolio {
 		eng := engine.New(&BuyAndHold{}, append([]engine.Option{
 			engine.WithDataProvider(provider),
 			engine.WithAssetProvider(assets),
@@ -93,23 +138,28 @@ var _ = Describe("BuyAndHold", func() {
 		Expect(engine.ApplyParams(eng, preset, params)).To(Succeed())
 
 		result, err := eng.Backtest(context.Background(),
-			time.Date(2023, 3, 10, 0, 0, 0, 0, nyc), time.Date(2024, 12, 31, 23, 0, 0, 0, nyc))
+			start, time.Date(2024, 12, 31, 23, 0, 0, 0, nyc))
 		Expect(err).NotTo(HaveOccurred())
 
 		return result
 	}
 
-	// tradeMonths returns each month that has a buy or a sell, in order.
-	tradeMonths := func(result portfolio.Portfolio) []string {
-		var months []string
+	// run backtests from Friday, March 10, 2023.
+	run := func(preset string, params map[string]string, opts ...engine.Option) portfolio.Portfolio {
+		return runFrom(time.Date(2023, 3, 10, 0, 0, 0, 0, nyc), preset, params, opts...)
+	}
+
+	// tradeDays returns each day that has a buy or a sell, in order.
+	tradeDays := func(result portfolio.Portfolio) []string {
+		var days []string
 
 		for _, txn := range result.Transactions() {
 			if txn.Type == asset.BuyTransaction || txn.Type == asset.SellTransaction {
-				months = append(months, txn.Date.In(nyc).Format("2006-01"))
+				days = append(days, txn.Date.In(nyc).Format(time.DateOnly))
 			}
 		}
 
-		return slices.Compact(months)
+		return slices.Compact(days)
 	}
 
 	It("buys SPY by default", func() {
@@ -141,14 +191,81 @@ var _ = Describe("BuyAndHold", func() {
 		Expect(strategy.Holdings[0].Asset.Ticker).To(Equal("SPY"))
 	})
 
-	It("buys at the first month-end and rebalances every December by default", func() {
+	It("buys on the first day and rebalances every December by default", func() {
 		result := run("SixtyForty", nil)
-		Expect(tradeMonths(result)).To(Equal([]string{"2023-03", "2023-12", "2024-12"}))
+		Expect(tradeDays(result)).To(Equal([]string{"2023-03-10", "2023-12-29", "2024-12-31"}))
 	})
+
+	It("buys on the next trading day when the start date is not one", func() {
+		// January 1, 2023 is a Sunday.
+		result := runFrom(time.Date(2023, 1, 1, 0, 0, 0, 0, nyc), "SixtyForty", map[string]string{"rebalance": "false"})
+		Expect(tradeDays(result)).To(Equal([]string{"2023-01-02"}))
+	})
+
+	It("rebalances only at the end of December when an asset lists earlier that month", func() {
+		// CAT has no prices before 2023-12-12.
+		result := run("", map[string]string{"holdings": "SPY:0.5,CAT:0.5"})
+		Expect(tradeDays(result)).To(Equal([]string{"2023-03-10", "2023-12-12", "2023-12-29", "2024-12-31"}))
+	})
+
+	DescribeTable("trades on the same days whatever the schedule",
+		func(schedule string, rebalance bool, expected []string) {
+			strategy := &rescheduled{schedule: schedule}
+			strategy.Rebalance = rebalance
+			strategy.Holdings = portfolio.WeightedAssetList{{Asset: spy, Weight: 0.5}, {Asset: ief, Weight: 0.3}, {Asset: ant, Weight: 0.2}}
+
+			eng := engine.New(strategy, engine.WithDataProvider(provider),
+				engine.WithAssetProvider(assets), engine.WithInitialDeposit(100_000))
+			result, err := eng.Backtest(context.Background(),
+				time.Date(2023, 3, 10, 0, 0, 0, 0, nyc), time.Date(2024, 12, 31, 23, 0, 0, 0, nyc))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tradeDays(result)).To(Equal(expected))
+
+			// No asset trades twice on one day.
+			seen := map[string]int{}
+			for _, txn := range result.Transactions() {
+				if txn.Type == asset.BuyTransaction || txn.Type == asset.SellTransaction {
+					seen[txn.Asset.Ticker+txn.Date.In(nyc).Format(time.DateOnly)]++
+				}
+			}
+
+			Expect(seen).To(HaveEach(1))
+		},
+		func(schedule string, rebalance bool, _ []string) string {
+			return fmt.Sprintf("%s, rebalance=%t", schedule, rebalance)
+		},
+		scheduleEntries(),
+	)
 
 	It("never trades after the first purchase with --rebalance=false", func() {
 		result := run("SixtyForty", map[string]string{"rebalance": "false"})
-		Expect(tradeMonths(result)).To(Equal([]string{"2023-03"}))
+		Expect(tradeDays(result)).To(Equal([]string{"2023-03-10"}))
+	})
+
+	It("holds cash for unavailable assets and buys each on the day it lists", func() {
+		result := run("", map[string]string{"holdings": "SPY:0.5,ANT:0.2,BEE:0.1", "rebalance": "false"})
+
+		cost := map[string]float64{}
+		day := map[string]string{}
+
+		for _, txn := range result.Transactions() {
+			if txn.Type == asset.BuyTransaction {
+				cost[txn.Asset.Ticker] -= txn.Amount
+				day[txn.Asset.Ticker] += txn.Date.In(nyc).Format(time.DateOnly)
+			}
+		}
+
+		Expect(day).To(Equal(map[string]string{"SPY": "2023-03-10", "ANT": "2023-08-15", "BEE": "2024-02-15"}))
+		Expect(cost["SPY"]).To(BeNumerically("~", 50_000, 200))
+		Expect(cost["ANT"]).To(BeNumerically("~", 20_000, 200))
+		Expect(cost["BEE"]).To(BeNumerically("~", 10_000, 200))
+		Expect(result.Cash()).To(BeNumerically("~", 20_000, 400))
+	})
+
+	It("buys a late asset on the day it lists when rebalancing", func() {
+		result := run("", map[string]string{"holdings": "SPY:0.5,ANT:0.5"})
+		Expect(result.Holdings()).To(HaveKey(ant))
+		Expect(tradeDays(result)).To(Equal([]string{"2023-03-10", "2023-08-15", "2023-12-29", "2024-12-31"}))
 	})
 
 	It("does not buy again when it starts with existing holdings", func() {
