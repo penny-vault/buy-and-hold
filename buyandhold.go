@@ -74,8 +74,8 @@ func (s *BuyAndHold) Describe() engine.StrategyDescription {
 		ShortCode:   "bnh",
 		Description: description,
 		Source:      "",
-		Version:     "1.1.0",
-		VersionDate: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
+		Version:     "1.2.0",
+		VersionDate: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
 		Schedule:    "@monthend",
 		Benchmark:   "SPY",
 	}
